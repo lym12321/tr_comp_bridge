@@ -19,6 +19,8 @@ struct command_t {
     float vx, vy, rotate;
 };
 
+TR_SCHEMA(command_t, vx, vy, rotate);
+
 bridge::sender<drive_t, bridge::latest> drive{"drive"};
 bridge::receiver<command_t> cmd{"cmd"};
 

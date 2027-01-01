@@ -40,6 +40,8 @@ struct command_t {
     float vx, vy, rotate;
 };
 
+TR_SCHEMA(command_t, vx, vy, rotate);
+
 struct drive_t {
     uint32_t sample_us;
     float speed[4];
@@ -88,7 +90,7 @@ USB 和串口都按此上限静态分配索引表，每个槽在本板上占 4 B
 
 在类型所在的命名空间中，首次定义通道前写一次 `TR_SCHEMA`。编译器按列出的顺序生成只读字段表。上例中 `sample_us` 位于偏移 0，`speed` 从偏移 4 开始，含 4 个 `float`。
 
-每个类型最多列出 255 个成员，支持 8、16、32、64 位定宽整数、`float`、`double` 及其一维原生数组。省略字段仍传输完整载荷。上例的 `cmd` 省略了整张表，主机按约定的 12 B 布局发送指令。
+每个类型最多列出 255 个成员，支持 8、16、32、64 位定宽整数、`float`、`double` 及其一维原生数组。上例的 `cmd` 描述了全部 12 B，主机可以按 `vx`、`vy`、`rotate` 发送指令。省略字段仍传输完整载荷，主机需要按约定的字节布局写入。
 
 ## 在板上启用串口
 
