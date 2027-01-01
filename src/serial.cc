@@ -30,6 +30,13 @@ TaskHandle_t worker;
 packet_t packets[slots];
 uint32_t head, tail;
 
+void notify() {
+    if (!worker) return;
+    BaseType_t wake = pdFALSE;
+    vTaskNotifyGiveFromISR(worker, &wake);
+    portYIELD_FROM_ISR(wake);
+}
+
 // 所选端口的 ISR 独占写端。任务在临界区交接槽位，读完才推进 tail。
 void receive(bsp_serial_t src, const uint8_t *data, std::size_t len) {
     static std::optional<uint32_t> gap;
@@ -61,11 +68,7 @@ void receive(bsp_serial_t src, const uint8_t *data, std::size_t len) {
         ++head;
     }
     if (len) gap = session;
-    if (empty && worker) {
-        BaseType_t wake = pdFALSE;
-        vTaskNotifyGiveFromISR(worker, &wake);
-        portYIELD_FROM_ISR(wake);
-    }
+    if (empty) notify();
 }
 
 void run(void *) {
@@ -118,7 +121,7 @@ void run(void *) {
             }
         }
 
-        // 发送队列满时下一 tick 再提交，期间继续处理已到达的接收片段。
+        // UART 队列满时下一 tick 再提交，期间继续处理已到达的接收片段。
         if (busy_tick && *busy_tick == xTaskGetTickCount()) {
             if (!response.empty()) vTaskDelay(1);
             else if (!packet) ulTaskNotifyTake(pdTRUE, 1);
@@ -139,7 +142,8 @@ void run(void *) {
             ? bsp_serial_send_async(port, out.data(), out.size()) : BSP_STATUS_OFFLINE;
         bsp_sys_exit_critical(state);
         if (status == BSP_STATUS_BUSY) {
-            busy_tick = xTaskGetTickCount();
+            if (port < E_USB_CDC_0) busy_tick = xTaskGetTickCount();
+            else if (!response.empty() || !packet) ulTaskNotifyTake(pdTRUE, 1);
         } else if (status != BSP_STATUS_OK) {
             response = {};
             core::reset(false);
@@ -169,6 +173,7 @@ bool init(const char *name, serial cfg) {
         core::cancel_init();
         return false;
     }
+    if (port >= E_USB_CDC_0) bsp_usb_cdc_set_tx_callback(port - E_USB_CDC_0, notify);
     return xTaskCreateStatic(run, "bridge", std::size(stack), nullptr, osPriorityNormal, stack, &task) != nullptr;
 }
 

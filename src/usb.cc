@@ -29,6 +29,13 @@ packet_t packets[slots];
 uint32_t head, tail;
 std::optional<uint32_t> overflow;
 
+void notify() {
+    if (!worker) return;
+    BaseType_t wake = pdFALSE;
+    vTaskNotifyGiveFromISR(worker, &wake);
+    portYIELD_FROM_ISR(wake);
+}
+
 void receive(const uint8_t *data, std::size_t len) {
     const auto session = bsp_usb_winusb_session();
     // 新会话首包复用旧槽。任务可能仍在读取 tail，须等它自行释放。
@@ -43,11 +50,7 @@ void receive(const uint8_t *data, std::size_t len) {
     packet.timestamp = bsp_time_get_ms_isr();
     packet.len = static_cast<uint8_t>(len);
     std::memcpy(packet.bytes, data, len);
-    if (head++ == tail && worker) {
-        BaseType_t wake = pdFALSE;
-        vTaskNotifyGiveFromISR(worker, &wake);
-        portYIELD_FROM_ISR(wake);
-    }
+    if (head++ == tail) notify();
 }
 
 void run(void *) {
@@ -126,8 +129,7 @@ void run(void *) {
         }
 
         if (busy) {
-            if (!response.empty() || !bytes.empty()) vTaskDelay(1);
-            else if (!packet) ulTaskNotifyTake(pdTRUE, 1);
+            if (!response.empty() || !bytes.empty() || !packet) ulTaskNotifyTake(pdTRUE, 1);
             continue;
         }
         const bool ack = !response.empty() && !core::draining();
@@ -143,7 +145,7 @@ void run(void *) {
             : BSP_STATUS_OFFLINE;
         bsp_sys_exit_critical(state);
         if (status == BSP_STATUS_BUSY) {
-            vTaskDelay(1);
+            ulTaskNotifyTake(pdTRUE, 1);
         } else if (status != BSP_STATUS_OK) {
             response = {};
             core::reset(false);
@@ -169,6 +171,7 @@ bool init(const char *name, usb_transport) {
         core::cancel_init();
         return false;
     }
+    bsp_usb_winusb_set_tx_callback(notify);
     return xTaskCreateStatic(run, "bridge_usb", std::size(stack), nullptr, osPriorityNormal, stack, &task) != nullptr;
 }
 
