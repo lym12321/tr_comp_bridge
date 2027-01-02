@@ -64,7 +64,7 @@ void run(void *) {
     auto session = bsp_usb_winusb_session();
     std::size_t used = 0;
     wire::bytes_t bytes, response;
-    bool desynchronized = false, reply_busy = false;
+    bool desynchronized = false, reply_busy = false, flush = false;
     const auto take = [&](std::size_t end) {
         const auto n = std::min(end - used, bytes.size());
         std::memcpy(frame + used, bytes.data(), n);
@@ -87,6 +87,7 @@ void run(void *) {
         overflow.reset();
         bsp_sys_exit_critical(lock);
         if (session != current || (lost && !desynchronized)) {
+            if (session != current) flush = false;
             session = current;
             reset(lost);
         }
@@ -133,27 +134,35 @@ void run(void *) {
             continue;
         }
         const bool ack = !response.empty() && !core::draining();
-        const auto tx = ack ? response : core::pending();
-        if (tx.empty()) {
+        const auto tx = ack ? response : core::pending([] { xTaskNotifyGive(worker); });
+        if (tx.empty() && !flush) {
             if (!packet) ulTaskNotifyTake(pdTRUE, core::online() ? 1 : portMAX_DELAY);
             continue;
         }
 
+        // 连续满块共用一次结尾短包。队列见底时立即补 ZLP，短消息和回复自行收尾。
+        const bool full = tx.size() == stream_size;
         const auto state = bsp_sys_enter_critical();
-        const auto status = session == bsp_usb_winusb_session() && overflow != session
-            ? bsp_usb_winusb_send(tx.data(), static_cast<uint16_t>(tx.size()))
-            : BSP_STATUS_OFFLINE;
+        if (session != bsp_usb_winusb_session() || overflow == session) {
+            bsp_sys_exit_critical(state);
+            continue;
+        }
+        const auto status = bsp_usb_winusb_write(tx.empty() ? nullptr : tx.data(),
+                                                static_cast<uint16_t>(tx.size()), !full);
         bsp_sys_exit_critical(state);
         if (status == BSP_STATUS_BUSY) {
             ulTaskNotifyTake(pdTRUE, 1);
-        } else if (status != BSP_STATUS_OK) {
+            continue;
+        }
+        flush = status == BSP_STATUS_OK && full;
+        if (status != BSP_STATUS_OK) {
             response = {};
             core::reset(false);
         } else if (ack) {
             response = {};
             reply_busy = true;
             core::replied();
-        } else {
+        } else if (!tx.empty()) {
             core::borrow();
         }
     }

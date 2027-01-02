@@ -129,7 +129,7 @@ void run(void *) {
         }
         busy_tick.reset();
         const bool ack = !response.empty() && !core::draining();
-        auto tx = ack ? response : core::pending();
+        auto tx = ack ? response : core::pending([] { xTaskNotifyGive(worker); });
         if (tx.empty()) {
             if (!packet) ulTaskNotifyTake(pdTRUE, core::online() ? 1 : portMAX_DELAY);
             continue;

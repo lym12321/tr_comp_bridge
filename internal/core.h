@@ -40,7 +40,8 @@ bool subscribe(uint16_t id, bool enabled);
 bool draining();
 
 // 返回封闭块的未提交部分。BUSY 时保留原位，下次重试。
-wire::bytes_t pending();
+// 队列为空时，下一次入队在发送任务退出临界区后调用 wake。
+wire::bytes_t pending(void (*wake)() = nullptr);
 void consume(std::size_t size);  // Serial 已复制一条消息，按编码前的长度前移。
 void borrow();                   // USB 已借走整块，完成或取消后再 release()。
 void release();

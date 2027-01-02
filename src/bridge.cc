@@ -22,6 +22,7 @@ static constinit struct {
 // 写块由发送任务和 Bridge 任务共享。封闭块只由 Bridge 任务推进。
 static constinit struct {
     uint8_t *write, *spare;
+    void (*wake)();
     std::size_t capacity, used;
     uint64_t epoch;
     tx_stats_t stats;
@@ -33,6 +34,7 @@ static constinit bool borrowed{};
 static constexpr uint16_t bench_id = UINT16_MAX;
 static constinit uint16_t bench_count{};
 static constinit uint32_t bench_sequence{};
+static constinit bool bench_ready{};
 
 bool init(const char *name, std::size_t limit, std::span<detail::rx *> index,
           std::span<uint8_t> storage) {
@@ -92,6 +94,7 @@ void reset(bool connected) {
     const auto key = bsp_sys_enter_critical();
     for (auto *p = detail::tx_head; p; p = p->next)
         static_cast<detail::tx *>(p)->enabled = false;
+    output.wake = nullptr;
     clear_write();
     bsp_sys_exit_critical(key);
     // 已借出的块仍归 USB，直到传输完成或取消。
@@ -99,6 +102,7 @@ void reset(bool connected) {
     drain_bytes = 0;
     bench_count = 0;
     bench_sequence = 0;
+    bench_ready = false;
     for (auto *p : rx) p->update(*p, nullptr, 0);
     state = connected ? state_e::online : state_e::offline;
 }
@@ -262,28 +266,33 @@ bool draining() {
     return drain_bytes || borrowed;
 }
 
-wire::bytes_t pending() {
+wire::bytes_t pending(void (*wake)()) {
     if (borrowed || !sealed.empty()) return sealed;
     const auto key = bsp_sys_enter_critical();
     if (output.used) {
         sealed = {output.write, output.used};
         std::swap(output.write, output.spare);
+        bench_ready = false;
         clear_write();
     }
     const bool send_bench = sealed.empty() && bench_count && bench_count != UINT16_MAX;
+    output.wake = sealed.empty() && !send_bench ? wake : nullptr;
     if (send_bench) {
         ++output.stats.accepted;
         output.stats.bytes += max_payload;
     }
     bsp_sys_exit_critical(key);
     if (send_bench) {
-        // spare 未被 USB 借用，业务任务只写 write。大块清零留在临界区外。
+        // 业务任务只写 write。换块前 spare 的帧头和零填充可以复用。
         auto *frame = output.spare;
-        wire::write_u16(frame, bench_id);
-        wire::write_u16(frame + 2, max_payload);
         auto *payload = frame + wire::header_size;
+        if (!bench_ready) {
+            wire::write_u16(frame, bench_id);
+            wire::write_u16(frame + 2, max_payload);
+            std::memset(payload + sizeof(bench_sequence), 0, max_payload - sizeof(bench_sequence));
+            bench_ready = true;
+        }
         std::memcpy(payload, &bench_sequence, sizeof(bench_sequence));
-        std::memset(payload + sizeof(bench_sequence), 0, max_payload - sizeof(bench_sequence));
         sealed = {frame, wire::header_size + max_payload};
         ++bench_sequence;
         --bench_count;
@@ -312,6 +321,15 @@ tx_stats_t tx_stats() {
     return stats;
 }
 
+}
+
+bool bridge::detail::tx::submit(const void *data, policy mode) {
+    const auto key = bsp_sys_enter_critical();
+    const bool accepted = enabled && push(data, mode);
+    const auto wake = accepted ? std::exchange(core::output.wake, nullptr) : nullptr;
+    bsp_sys_exit_critical(key);
+    if (wake) wake();
+    return accepted;
 }
 
 bool bridge::detail::tx::push(const void *data, policy mode) {

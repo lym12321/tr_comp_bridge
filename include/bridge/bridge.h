@@ -54,6 +54,9 @@ struct tx : channel {
     uint16_t offset{};
     uint64_t epoch{};
 
+    bool submit(const void *data, policy mode);
+
+private:
     bool push(const void *data, policy mode);
 };
 
@@ -80,10 +83,7 @@ public:
 
     // 仅限任务调用。成功表示已同步复制，未订阅或写块空间不足时返回 false。
     bool send(const T &data) {
-        const auto state = bsp_sys_enter_critical();
-        const bool accepted = enabled && push(std::addressof(data), P);
-        bsp_sys_exit_critical(state);
-        return accepted;
+        return submit(std::addressof(data), P);
     }
 };
 
