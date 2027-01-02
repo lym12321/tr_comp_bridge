@@ -12,7 +12,7 @@
 
 方向固定从 MCU 看，0 为 TX，1 为 RX。方向内名称唯一，每个方向 ID 从 1 连续分配，互不影响。会话内已有映射固定，TX 允许在末尾追加，RX 在初始化时确定。Host 收到普通消息仅查 TX 表，MCU 仅查 RX 表。长度与通道声明不符时不投递、不更新时间和序号。长度相同仍可能语义不兼容，修改字段含义时换名称或同步发布两端类型。
 
-v1 的设备负载上限建议 USB 2044 B、Serial 480 B，允许 MCU 报告更小的值，最小 128 B。此限制同时用于管理和业务，注册时验证。长度 0 非法。业务数据固定长度。协议不添加序列号、时间戳、策略或 Schema。需要回溯的采样序号和时间由应用自己写入。
+v1 的设备负载上限建议 USB 2044 B、Serial 480 B，允许 MCU 报告更小的值，最小 128 B。此限制同时用于管理和业务，注册时验证。长度 0 非法。具名通道固定长度。协议不添加序列号、时间戳、策略或 Schema。需要回溯的采样序号和时间由应用自己写入。
 
 ## 管理请求
 
@@ -27,6 +27,7 @@ ID 0 的 payload 以四字节开头，依次为 op:u8、status:u8、rid:u16。�
 | 5 | UNSUBSCRIBE | tx_id:u16 | tx_id:u16 |
 | 6 | STATS | 空 | 以下 8 个 u32 |
 | 7 | BENCH | count:u16 | count:u16 |
+| 8 | RAW | action:u16 | action:u16 |
 
 CHANNELS 每次返回一个条目，首次枚举使用 HELLO 时的两个 count。在线查询新增 TX 时，从已知最大 ID 的下一个 ID 开始读取，直到找到目标或收到 NOT_FOUND。后续查询可再次尝试该 ID。SCHEMA 从 index=0 开始，每次返回一个字段，直到 index+1=total。未提供描述返回 NO_SCHEMA。字段总数建议上限 255。通道表不含描述标志。
 
@@ -44,6 +45,12 @@ STATS 顺序为 tx_accepted、tx_bytes、tx_rejected、tx_overwritten、rx_accep
 | 7 | UNSUPPORTED | 未知操作或当前配置不支持 |
 
 外层帧完整且管理头可读时才能返回错误；管理头不足直接丢弃。解析成功前不改变状态。订阅按设置开关实现，重复请求返回相同结果。对同一通道，启用 ACK 应排在第一条新数据前，关闭 ACK 之后不再提交该轮旧数据。关闭时可以先排空已接受的旧帧再 ACK，Host 对已经退订的本地客户端立即停止投递。
+
+### 原始字节
+
+RAW 在当前会话按需启用 ID 65534，独立于通道目录和 BENCH。每帧传 1 至 max_payload 字节，保留消息边界。两个方向的目录都空出这个 ID 才能启用。已使用该 ID 或固件不支持时返回 UNSUPPORTED。
+
+action 为 1 时订阅板端发送，0 退订，确认与排空规则同 SUBSCRIBE 和 UNSUBSCRIBE。2 检查板端接收回调并启用主机写入，缺少回调返回 NOT_FOUND。各操作可重复请求。HELLO 或断线清除两端的启用状态。收发请求时，主机先等订阅成功再写，避免漏掉立即返回的消息。
 
 ### 按需测速
 
@@ -70,6 +77,8 @@ STATS 顺序为 tx_accepted、tx_bytes、tx_rejected、tx_overwritten、rx_accep
 | 5 | u32 | 6 | i32 |
 | 7 | u64 | 8 | i64 |
 | 9 | IEEE 754 f32 | 10 | IEEE 754 f64 |
+
+C++ 的 `char` 固定映射为 `u8`，`char[N]` 按 N 个字节传输，保留其中的零字节。
 
 count 为元素数，标量为 1。一维数组元素连续。offset 相对 payload 起点，允许显式空隙。拒绝零个元素、重复字段名、越界、重叠、未知类型。用宽整数检查 offset + count × width。动态解析失败时仍保留原始数据，动态写入必须拒绝不完整或无效的描述。
 
@@ -120,4 +129,4 @@ count 为元素数，标量为 1。一维数组元素连续。offset 相对 payl
 串口完整帧  01 01 02 04 02 06 02 39 01 02 46 00
 ```
 
-[固定向量](vectors.json) 中，`wire` 保存 12 组 USB 与串口帧，`serial_cases.stats_crc_zero` 单独保存上述边界样例，`ipc` 保存本地 IPC 报文。IPC 定义见 `trobot_host` 仓库的 `docs/host.md`。协议改动先改表，再用独立实现验证向量。
+[固定向量](vectors.json) 中，`wire` 保存 USB 与串口帧，`serial_cases.stats_crc_zero` 单独保存上述边界样例，`ipc` 保存本地 IPC 报文。IPC 定义见 `trobot_host` 仓库的 `docs/host.md`。协议改动先改表，再用独立实现验证向量。

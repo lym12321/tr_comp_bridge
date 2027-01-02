@@ -6,6 +6,7 @@ namespace bridge::detail {
 
 constinit channel *rx_head{};
 static constinit channel *tx_head{};
+static constinit uint16_t tx_count{};
 
 // 只追加，已发布节点的 next 和通道描述不再修改。
 static channel *senders() {
@@ -39,6 +40,10 @@ static constinit struct {
 static constinit wire::bytes_t sealed{};
 static constinit std::size_t drain_bytes{};
 static constinit bool borrowed{};
+static constexpr uint16_t raw_id = UINT16_MAX - 1;
+static constinit bool raw_tx{}, raw_rx{};
+static constinit receive_fn raw_callback{};
+
 // 仅 Bridge 任务读写。临时 ID 只在双方目录都未用到它时开放。
 static constexpr uint16_t bench_id = UINT16_MAX;
 static constinit uint16_t bench_count{};
@@ -58,26 +63,27 @@ bool init(const char *name, std::size_t limit, std::span<detail::rx *> index,
             if (wire::header_size + p->size > capacity) return false;
     }
 
-    const auto assign = [limit](detail::channel *head, std::size_t capacity) {
-        std::size_t count = 0;
+    const auto assign = [limit](detail::channel *head, std::size_t capacity, uint16_t &count) {
+        count = 0;
         for (auto *p = head; p; p = p->next) {
             if (count == capacity || count == UINT16_MAX || p->size > limit || !detail::valid_name(p->name))
                 return false;
             for (auto *q = head; q != p; q = q->next)
                 if (std::strcmp(q->name, p->name) == 0) return false;
-            p->id = static_cast<uint16_t>(++count);
+            p->id = ++count;
         }
         return true;
     };
-    if (!assign(detail::tx_head, UINT16_MAX) || !assign(detail::rx_head, index.size()))
+    uint16_t rx_count;
+    if (!assign(detail::tx_head, UINT16_MAX, detail::tx_count) ||
+        !assign(detail::rx_head, index.size(), rx_count))
         return false;
 
-    std::size_t count = 0;
     for (auto *p = detail::rx_head; p; p = p->next)
-        index[count++] = static_cast<detail::rx *>(p);
+        index[p->id - 1] = static_cast<detail::rx *>(p);
     board_name = name;
     max_payload = static_cast<uint16_t>(limit);
-    rx = index.first(count);
+    rx = index.first(rx_count);
     output.write = storage.data();
     output.spare = storage.subspan(capacity).data();
     output.capacity = capacity;
@@ -104,6 +110,7 @@ void reset(bool connected) {
     const auto key = bsp_sys_enter_critical();
     for (auto *p = detail::tx_head; p; p = p->next)
         static_cast<detail::tx *>(p)->enabled = false;
+    raw_tx = raw_rx = false;
     output.wake = nullptr;
     clear_write();
     bsp_sys_exit_critical(key);
@@ -123,6 +130,19 @@ bool online() {
 
 bool receive(wire::message_t msg, uint32_t timestamp_ms) {
     if (!msg.id) return false;
+    if (msg.id == raw_id && raw_rx) {
+        const auto key = bsp_sys_enter_critical();
+        const auto callback = raw_callback;
+        bsp_sys_exit_critical(key);
+        if (!callback || msg.payload.empty() || msg.payload.size() > max_payload) {
+            ++input.invalid;
+            return false;
+        }
+        ++input.accepted;
+        input.bytes += msg.payload.size();
+        callback(msg.payload);
+        return true;
+    }
     if (msg.id == bench_id && bench_count == UINT16_MAX && msg.payload.size() == max_payload) {
         ++input.accepted;
         input.bytes += max_payload;
@@ -151,7 +171,7 @@ static detail::tx *find_tx(uint16_t id) {
 
 wire::bytes_t manage(wire::message_t request, std::span<const uint8_t, 12> uid,
                      std::span<uint8_t, reply_size> dst) {
-    enum op_e : uint8_t { hello = 1, channels, schema, subscribe_tx, unsubscribe_tx, stats, bench };
+    enum op_e : uint8_t { hello = 1, channels, schema, subscribe_tx, unsubscribe_tx, stats, bench, raw };
     enum status_e : uint8_t { ok, bad_request, version, not_found, no_schema, no_session = 6, unsupported };
 
     const auto src = request.payload;
@@ -179,8 +199,9 @@ wire::bytes_t manage(wire::message_t request, std::span<const uint8_t, 12> uid,
         reset(false);
         state = state_e::opening;
 
-        uint16_t tx_count = 0;
-        for (auto *p = detail::senders(); p; p = p->next) ++tx_count;
+        const auto key = bsp_sys_enter_critical();
+        const auto tx_count = detail::tx_count;
+        bsp_sys_exit_critical(key);
         std::memcpy(body, args.data(), 6);
         std::memcpy(body + 6, uid.data(), uid.size());
         wire::write_u16(body + 18, max_payload);
@@ -198,6 +219,27 @@ wire::bytes_t manage(wire::message_t request, std::span<const uint8_t, 12> uid,
                 if (!output.capacity && find_tx(id)) return reply(unsupported);
                 return reply(not_found);
             }
+            std::memcpy(body, args.data(), 2);
+            return reply(ok, 2);
+        }
+        if (op == raw) {
+            if (args.size() != 2) return reply(bad_request);
+            const auto action = wire::read_u16(args.data());
+            if (action > 2) return reply(bad_request);
+            if (action == 1 && output.capacity < wire::header_size + max_payload) return reply(unsupported);
+            const auto key = bsp_sys_enter_critical();
+            status_e status = ok;
+            if (rx.size() >= raw_id || detail::tx_count >= raw_id) {
+                status = unsupported;
+            } else if (action == 2) {
+                raw_rx = raw_callback != nullptr;
+                if (!raw_rx) status = not_found;
+            } else {
+                if (raw_tx && !action) drain_bytes = sealed.size() + output.used;
+                raw_tx = action != 0;
+            }
+            bsp_sys_exit_critical(key);
+            if (status != ok) return reply(status);
             std::memcpy(body, args.data(), 2);
             return reply(ok, 2);
         }
@@ -344,16 +386,19 @@ void bridge::detail::tx::attach() {
         wire::header_size + size > core::output.capacity) return;
 
     // 在临界区外查重。若被另一注册任务抢占，只补查新加的节点。
-    std::size_t count = 0;
     channel *checked = nullptr;
     for (;;) {
         auto *head = senders();
         for (auto *p = head; p != checked; p = p->next) {
-            if (std::strcmp(p->name, name) == 0 || ++count == UINT16_MAX) return;
+            if (std::strcmp(p->name, name) == 0) return;
         }
         const auto key = bsp_sys_enter_critical();
         if (tx_head == head) {
-            id = static_cast<uint16_t>(count + 1);
+            if (tx_count == UINT16_MAX || (tx_count + 1 == core::raw_id && (core::raw_tx || core::raw_rx))) {
+                bsp_sys_exit_critical(key);
+                return;
+            }
+            id = ++tx_count;
             next = head;
             tx_head = this;
             bsp_sys_exit_critical(key);
@@ -364,34 +409,53 @@ void bridge::detail::tx::attach() {
     }
 }
 
-bool bridge::detail::tx::submit(const void *data, policy mode) {
-    const auto key = bsp_sys_enter_critical();
-    const bool accepted = enabled && push(data, mode);
-    const auto wake = accepted ? std::exchange(core::output.wake, nullptr) : nullptr;
-    bsp_sys_exit_critical(key);
-    if (wake) wake();
-    return accepted;
-}
+namespace bridge {
 
-bool bridge::detail::tx::push(const void *data, policy mode) {
+static bool submit(wire::message_t msg, const bool &enabled, detail::tx *replace) {
+    const auto key = bsp_sys_enter_critical();
+    if (!enabled) {
+        bsp_sys_exit_critical(key);
+        return false;
+    }
     auto &out = core::output;
-    if (mode == latest && epoch == out.epoch) {
-        std::memcpy(out.write + offset, data, size);
+    if (replace && replace->epoch == out.epoch) {
+        std::memcpy(out.write + replace->offset, msg.payload.data(), msg.payload.size());
         ++out.stats.overwritten;
     } else {
-        const auto msg = wire::encode({out.write + out.used, out.capacity - out.used},
-                                      {id, {static_cast<const uint8_t *>(data), size}});
-        if (msg.empty()) {
+        const auto frame = wire::encode({out.write + out.used, out.capacity - out.used}, msg);
+        if (frame.empty()) {
             ++out.stats.rejected;
+            bsp_sys_exit_critical(key);
             return false;
         }
-        if (mode == latest) {
-            epoch = out.epoch;
-            offset = static_cast<uint16_t>(out.used + wire::header_size);
+        if (replace) {
+            replace->epoch = out.epoch;
+            replace->offset = static_cast<uint16_t>(out.used + wire::header_size);
         }
-        out.used += msg.size();
+        out.used += frame.size();
     }
     ++out.stats.accepted;
-    out.stats.bytes += size;
+    out.stats.bytes += msg.payload.size();
+    const auto wake = std::exchange(out.wake, nullptr);
+    bsp_sys_exit_critical(key);
+    if (wake) wake();
     return true;
+}
+
+bool detail::tx::submit(const void *data, policy mode) {
+    return bridge::submit({id, {static_cast<const uint8_t *>(data), size}}, enabled,
+                          mode == latest ? this : nullptr);
+}
+
+bool write(std::span<const uint8_t> bytes) {
+    if (bytes.empty() || bytes.size() > core::max_payload) return false;
+    return submit({core::raw_id, bytes}, core::raw_tx, nullptr);
+}
+
+void on_receive(receive_fn callback) {
+    const auto key = bsp_sys_enter_critical();
+    core::raw_callback = callback;
+    bsp_sys_exit_critical(key);
+}
+
 }

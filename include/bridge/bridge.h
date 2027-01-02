@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <type_traits>
 
 #include "bsp/sys.h"
@@ -12,6 +13,16 @@
 namespace bridge {
 
 enum policy { queue, latest };
+
+// 每次写一条非空消息。仅限任务调用，未订阅、超长或发送区已满时返回 false。
+bool write(std::span<const uint8_t> bytes);
+inline bool write(const void *data, std::size_t len) {
+    return data && write({static_cast<const uint8_t *>(data), len});
+}
+
+// 在 Bridge 任务中同步调用，字节只在回调期间有效。传 nullptr 取消，已开始的回调可执行完。
+using receive_fn = void (*)(std::span<const uint8_t>);
+void on_receive(receive_fn callback);
 
 template <class T>
 struct sample {
@@ -56,9 +67,6 @@ struct tx : channel {
 
     void attach();
     bool submit(const void *data, policy mode);
-
-private:
-    bool push(const void *data, policy mode);
 };
 
 struct rx : channel {
