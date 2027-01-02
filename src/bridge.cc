@@ -4,7 +4,16 @@
 
 namespace bridge::detail {
 
-constinit channel *tx_head{}, *rx_head{};
+constinit channel *rx_head{};
+static constinit channel *tx_head{};
+
+// 只追加，已发布节点的 next 和通道描述不再修改。
+static channel *senders() {
+    const auto key = bsp_sys_enter_critical();
+    auto *head = tx_head;
+    bsp_sys_exit_critical(key);
+    return head;
+}
 
 }
 
@@ -78,6 +87,7 @@ bool init(const char *name, std::size_t limit, std::span<detail::rx *> index,
 
 void cancel_init() {
     state = state_e::uninitialized;
+    max_payload = 0;
 }
 
 static void clear_write() {
@@ -134,7 +144,7 @@ void invalid_frame() {
 }
 
 static detail::tx *find_tx(uint16_t id) {
-    auto *p = detail::tx_head;
+    auto *p = detail::senders();
     while (p && p->id != id) p = p->next;
     return static_cast<detail::tx *>(p);
 }
@@ -170,7 +180,7 @@ wire::bytes_t manage(wire::message_t request, std::span<const uint8_t, 12> uid,
         state = state_e::opening;
 
         uint16_t tx_count = 0;
-        for (auto *p = detail::tx_head; p; p = p->next) ++tx_count;
+        for (auto *p = detail::senders(); p; p = p->next) ++tx_count;
         std::memcpy(body, args.data(), 6);
         std::memcpy(body + 6, uid.data(), uid.size());
         wire::write_u16(body + 18, max_payload);
@@ -321,6 +331,37 @@ tx_stats_t tx_stats() {
     return stats;
 }
 
+}
+
+void bridge::detail::tx::attach() {
+    if (!core::max_payload) {
+        // 全局构造阶段尚未启动调度器，统一由 init 校验、编号。
+        next = tx_head;
+        tx_head = this;
+        return;
+    }
+    if (!valid_name(name) || size > core::max_payload ||
+        wire::header_size + size > core::output.capacity) return;
+
+    // 在临界区外查重。若被另一注册任务抢占，只补查新加的节点。
+    std::size_t count = 0;
+    channel *checked = nullptr;
+    for (;;) {
+        auto *head = senders();
+        for (auto *p = head; p != checked; p = p->next) {
+            if (std::strcmp(p->name, name) == 0 || ++count == UINT16_MAX) return;
+        }
+        const auto key = bsp_sys_enter_critical();
+        if (tx_head == head) {
+            id = static_cast<uint16_t>(count + 1);
+            next = head;
+            tx_head = this;
+            bsp_sys_exit_critical(key);
+            return;
+        }
+        bsp_sys_exit_critical(key);
+        checked = head;
+    }
 }
 
 bool bridge::detail::tx::submit(const void *data, policy mode) {

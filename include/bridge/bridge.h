@@ -34,26 +34,27 @@ consteval uint16_t payload_size() {
 }
 
 struct channel {
-    channel *next;
+    channel *next{};
     const char *name;
     std::span<const field_t> fields;
     uint16_t size;
     uint16_t id{};
 
     template <class T>
-    channel(channel *&head, const char *name, std::type_identity<T>)
-        : next(head), name(name), fields(schema<T>()), size(payload_size<T>()) { head = this; }
+    channel(const char *name, std::type_identity<T>)
+        : name(name), fields(schema<T>()), size(payload_size<T>()) {}
     channel(const channel &) = delete;
     channel &operator=(const channel &) = delete;
 };
 
-extern channel *tx_head, *rx_head;
+extern channel *rx_head;
 
 struct tx : channel {
     bool enabled{};
     uint16_t offset{};
     uint64_t epoch{};
 
+    void attach();
     bool submit(const void *data, policy mode);
 
 private:
@@ -67,12 +68,15 @@ struct rx : channel {
 
 }
 
-// 通道在模块内静态定义，名称使用字符串字面量。
+// 通道和名称须常驻。初始化后也可在任务中构造 sender。
 template <class T, policy P = queue>
 class sender : private detail::tx {
 public:
     explicit sender(const char *name)
-        : tx{{detail::tx_head, name, std::type_identity<T>{}}} {}
+        : tx{{name, std::type_identity<T>{}}} { attach(); }
+
+    // init 成功后可检查注册结果，与当前是否有人订阅无关。
+    [[nodiscard]] bool registered() const { return id != 0; }
 
     [[nodiscard]] bool subscribed() const {
         const auto state = bsp_sys_enter_critical();
@@ -94,8 +98,10 @@ public:
 
     // 回调由 Bridge 任务在临界区外同步调用，参数只在回调期间有效。
     explicit receiver(const char *name, callback_t callback = nullptr)
-        : rx{{detail::rx_head, name, std::type_identity<T>{}}, update_sample},
-          callback_(callback) {}
+        : rx{{name, std::type_identity<T>{}}, update_sample}, callback_(callback) {
+        next = detail::rx_head;
+        detail::rx_head = this;
+    }
 
     [[nodiscard]] sample<T> snapshot() const {
         const auto state = bsp_sys_enter_critical();

@@ -48,7 +48,11 @@ command_t command(uint32_t timeout_ms) {
 }
 ```
 
-通道在启动时自动注册。`TR_SCHEMA` 向上位机提供字段名和类型，须写在首次定义通道之前。按字段名发送指令时，字段表须覆盖整个载荷。
+`receiver` 在 `bridge::init()` 前定义。`sender` 也可以在初始化后的任务里定义，例如 `static bridge::sender<drive_t> drive{"drive"};`。通道对象和名称须一直有效。新增通道后，直接运行 `trobot channels` 或按名称订阅即可。
+
+初始化后可用 `drive.registered()` 检查注册结果。名称无效、同方向重名或载荷过大时，新通道注册失败。`drive.subscribed()` 表示已有订阅者。
+
+`TR_SCHEMA` 向上位机提供字段名和类型，须写在首次定义通道之前。按字段名发送指令时，字段表须覆盖整个载荷。
 
 控制任务每次采样后，将时间戳和四轮速度填入 `drive_t state`，调用 `drive.send(state)` 发布。无人订阅或发送空间不足时返回 `false`。`bridge::latest` 用新轮速覆盖当前发送块中的旧值，默认的 `bridge::queue` 逐帧追加。
 

@@ -10,7 +10,7 @@
 | 2 | u16 | size，仅包含 payload 的字节数 |
 | 4 | byte[size] | 负载，无额外尾部填充 |
 
-方向固定从 MCU 看，0 为 TX，1 为 RX。方向内名称唯一，每个方向 ID 从 1 连续分配，互不影响。会话内禁止变更映射。Host 收到普通消息仅查 TX 表，MCU 仅查 RX 表。长度与通道声明不符时不投递、不更新时间和序号。长度相同仍可能语义不兼容，修改字段含义时换名称或同步发布两端类型。
+方向固定从 MCU 看，0 为 TX，1 为 RX。方向内名称唯一，每个方向 ID 从 1 连续分配，互不影响。会话内已有映射固定，TX 允许在末尾追加，RX 在初始化时确定。Host 收到普通消息仅查 TX 表，MCU 仅查 RX 表。长度与通道声明不符时不投递、不更新时间和序号。长度相同仍可能语义不兼容，修改字段含义时换名称或同步发布两端类型。
 
 v1 的设备负载上限建议 USB 2044 B、Serial 480 B，允许 MCU 报告更小的值，最小 128 B。此限制同时用于管理和业务，注册时验证。长度 0 非法。业务数据固定长度。协议不添加序列号、时间戳、策略或 Schema。需要回溯的采样序号和时间由应用自己写入。
 
@@ -28,7 +28,7 @@ ID 0 的 payload 以四字节开头，依次为 op:u8、status:u8、rid:u16。�
 | 6 | STATS | 空 | 以下 8 个 u32 |
 | 7 | BENCH | count:u16 | count:u16 |
 
-CHANNELS 每次返回一个条目，依 HELLO 的两个 count 枚举。SCHEMA 从 index=0 开始，每次返回一个字段，直到 index+1=total。未提供描述返回 NO_SCHEMA。字段总数建议上限 255。通道表不含描述标志。
+CHANNELS 每次返回一个条目，首次枚举使用 HELLO 时的两个 count。在线查询新增 TX 时，从已知最大 ID 的下一个 ID 开始读取，直到找到目标或收到 NOT_FOUND。后续查询可再次尝试该 ID。SCHEMA 从 index=0 开始，每次返回一个字段，直到 index+1=total。未提供描述返回 NO_SCHEMA。字段总数建议上限 255。通道表不含描述标志。
 
 STATS 顺序为 tx_accepted、tx_bytes、tx_rejected、tx_overwritten、rx_accepted、rx_bytes、rx_invalid、sessions。从启动累计，按 2³² 回绕。accepted 计业务消息和测速帧，bytes 计对应的 payload，包含后来被覆盖的提交。rejected 计已订阅却无法接收的提交，未订阅跳过单独处理。rx_invalid 计无效业务消息、无效测速帧及损坏帧，管理错误不重复计数。sessions 计成功 HELLO。峰值占用、BSP 错误和实际提交量作为本地压测指标。
 
