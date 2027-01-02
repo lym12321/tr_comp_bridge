@@ -14,10 +14,16 @@ namespace bridge {
 
 enum policy { queue, latest };
 
-// 每次写一条非空消息。仅限任务调用，未订阅、超长或发送区已满时返回 false。
-bool write(std::span<const uint8_t> bytes);
-inline bool write(const void *data, std::size_t len) {
-    return data && write({static_cast<const uint8_t *>(data), len});
+// 每次发送一条非空消息。仅限任务调用，未订阅、超长或发送区已满时返回 false。
+bool send(std::span<const uint8_t> bytes);
+inline bool send(const void *data, std::size_t len) {
+    return data && send({static_cast<const uint8_t *>(data), len});
+}
+
+// 字符数组只省略末尾的一个 '\0'，保留中间的零字节。
+template <std::size_t N>
+bool send(const char (&text)[N]) {
+    return send(text, text[N - 1] == '\0' ? N - 1 : N);
 }
 
 // 在 Bridge 任务中同步调用，字节只在回调期间有效。传 nullptr 取消，已开始的回调可执行完。

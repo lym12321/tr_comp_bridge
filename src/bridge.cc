@@ -447,7 +447,7 @@ bool detail::tx::submit(const void *data, policy mode) {
                           mode == latest ? this : nullptr);
 }
 
-bool write(std::span<const uint8_t> bytes) {
+bool send(std::span<const uint8_t> bytes) {
     if (bytes.empty() || bytes.size() > core::max_payload) return false;
     return submit({core::raw_id, bytes}, core::raw_tx, nullptr);
 }
